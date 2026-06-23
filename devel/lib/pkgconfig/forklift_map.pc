@@ -1,0 +1,8 @@
+prefix=/home/libai/Code/forklift_ws_lsj/devel
+
+Name: forklift_map
+Description: Description of forklift_map
+Version: 0.1.0
+Cflags: -I/home/libai/Code/forklift_ws_lsj/src/forklift_map/include
+Libs: -L${prefix}/lib -lforklift_map_lib
+Requires: roscpp visualization_msgs geometry_msgs std_msgs tf2

@@ -1,0 +1,40 @@
+﻿<launch>
+  <!-- RViz single-vehicle rolling-task simulation. -->
+  <arg name="start_slot" default="38"/>
+  <arg name="target_slot" default="9"/>
+  <arg name="dwell_time" default="20.0"/>
+  <arg name="rolling_horizon" default="10.0"/>
+  <arg name="rolling_refresh_period" default="2.0"/>
+
+  <param name="/use_sim_time" value="false"/>
+
+  <rosparam command="load" file="$(find forklift_map)/config/map_param.yaml" />
+  <rosparam command="load" file="$(find forklift_planner)/config/planner_param.yaml" />
+
+  <!-- Override to a single simulated vehicle. -->
+  <param name="/forklift_planner/multi_vehicle/vehicle_count" value="1"/>
+  <rosparam subst_value="true" param="/forklift_planner/multi_vehicle/start_slots">[$(arg start_slot)]</rosparam>
+  <rosparam subst_value="true" param="/forklift_planner/multi_vehicle/target_slots">[$(arg target_slot)]</rosparam>
+  <param name="/forklift_planner/multi_vehicle/dwell_time" value="$(arg dwell_time)"/>
+  <param name="/forklift_planner/multi_vehicle/rolling_horizon" value="$(arg rolling_horizon)"/>
+  <param name="/forklift_planner/multi_vehicle/rolling_refresh_period" value="$(arg rolling_refresh_period)"/>
+  <param name="/forklift_planner/multi_vehicle/real_mode" value="false"/>
+
+  <node pkg="forklift_map" type="map_node" name="forklift_map" output="screen" />
+
+  <node pkg="forklift_planner"
+        type="multi_vehicle_patrol_node"
+        name="multi_vehicle_patrol_node"
+        output="screen">
+    <param name="target_only" value="0"/>
+    <!-- false means: after reaching one target and dwelling, assign the next reachable target. -->
+    <param name="one_shot" value="false"/>
+  </node>
+
+  <node pkg="rviz" type="rviz" name="rviz"
+        args="-d $(find forklift_map)/config/forklift.rviz"
+        required="false">
+    <env name="LIBGL_ALWAYS_SOFTWARE" value="1"/>
+    <env name="QT_X11_NO_MITSHM" value="1"/>
+  </node>
+</launch>

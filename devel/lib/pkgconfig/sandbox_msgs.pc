@@ -1,0 +1,8 @@
+prefix=/home/libai/Code/forklift_ws_lsj/devel
+
+Name: sandbox_msgs
+Description: Description of sandbox_msgs
+Version: 0.0.0
+Cflags: -I/home/libai/Code/forklift_ws_lsj/devel/include
+Libs: -L${prefix}/lib 
+Requires: 

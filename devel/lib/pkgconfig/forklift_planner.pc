@@ -1,0 +1,8 @@
+prefix=/home/libai/Code/forklift_ws_lsj/devel
+
+Name: forklift_planner
+Description: Description of forklift_planner
+Version: 0.1.0
+Cflags: 
+Libs: -L${prefix}/lib 
+Requires: roscpp visualization_msgs geometry_msgs std_msgs forklift_map sandbox_msgs

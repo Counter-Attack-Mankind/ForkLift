@@ -1,0 +1,2 @@
+experiment/chassis:experiment/lqr_controller:experiment/nokov_localization:experiment/pure_pursuit:experiment/sandbox_msgs:experiment/vrpn_client_ros:forklift_map:forklift_planner
+-DCATKIN_DEVEL_PREFIX=/home/libai/Code/forklift_ws_lsj/devel -DCMAKE_INSTALL_PREFIX=/home/libai/Code/forklift_ws_lsj/install -G Unix Makefiles
