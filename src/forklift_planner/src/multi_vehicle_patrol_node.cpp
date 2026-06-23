@@ -58,6 +58,11 @@ public:
             param_nh);
         nh_.param("target_only", target_only_, -1);
         nh_.param("one_shot", one_shot_, one_shot_);
+        rb_horizon_ = cfg_.rolling_horizon;
+        rb_horizon_refresh_period_ = cfg_.rolling_refresh_period;
+        rb_horizon_refresh_ = std::max(
+            1, static_cast<int>(std::lround(rb_horizon_refresh_period_ * pp_.update_rate)));
+        rb_one_shot_traj_ = cfg_.one_shot_traj;
         if (target_only_ >= 0) {
             target_only_ = std::max(0, std::min(7, target_only_));
             cfg_.vehicle_count = std::max(cfg_.vehicle_count, target_only_ + 1);
@@ -86,6 +91,7 @@ public:
             allocator_->buildCache();
         }
         initAgents();
+        one_shot_done_.assign(agents_.size(), false);
         dumpResourceSpans();  // Phase 1.3 验证:打印各车路径经过的资源占用区间
 
         if (cfg_.real_mode) {
@@ -406,78 +412,91 @@ private:
 
     // 滚动时域发布:推演 rb_horizon_ 秒,把每车时间参数化轨迹发到 /traj_i(刷新=滚动)。
     // hold 车(整段不动)发单点轨迹(size=1)作静止标志 → 控制器 idle 不控制。
+    // 滚动时域发布：重新推演并覆盖每辆车的短时轨迹。
     void publishHorizon() {
-        // 倒车排查诊断:换路径时扫该车 track 的 typeAtS,报告倒车段 s 区间(确认路径到底有没有倒车段)。
-        for (size_t i = 0; i < agents_.size(); ++i) {
-            const VehicleAgent& v = agents_[i];
-            if (v.track.empty() || rb_logged_gen_.size() <= i || rb_logged_gen_[i] == v.path_gen) continue;
-            rb_logged_gen_[i] = v.path_gen;
-            const double L = v.track.length();
-            // 两路并排:tagS=typeAtS标签判的倒车段;geoS=几何判(车头vs切向反向)的倒车段。
-            // 若 geo 有而 tag 无→标签没标对(用几何为准,推演已用几何);若都无→路径本就全程前进。
-            std::string tagS, geoS; bool tp = false, gp = false; double ts0 = 0, gs0 = 0;
-            for (double s = 0; s <= L + 1e-9; s += 0.05) {
-                const double ss = std::min(s, L);
-                bool trev = v.track.typeAtS(ss) == WpType::REVERSE;
-                const auto pa = v.track.poseAtS(std::max(0.0, ss - 0.05));
-                const auto pc = v.track.poseAtS(std::min(L, ss + 0.05));
-                const auto pm = v.track.poseAtS(ss);
-                bool grev = std::cos(pm.theta - std::atan2(pc.y - pa.y, pc.x - pa.x)) < 0.0;
-                if (trev && !tp) ts0 = s;
-                if (!trev && tp) tagS += "[" + std::to_string(ts0).substr(0,4) + "," + std::to_string(s).substr(0,4) + "] ";
-                tp = trev;
-                if (grev && !gp) gs0 = s;
-                if (!grev && gp) geoS += "[" + std::to_string(gs0).substr(0,4) + "," + std::to_string(s).substr(0,4) + "] ";
-                gp = grev;
-            }
-            if (tp) tagS += "[" + std::to_string(ts0).substr(0,4) + "," + std::to_string(L).substr(0,4) + "]";
-            if (gp) geoS += "[" + std::to_string(gs0).substr(0,4) + "," + std::to_string(L).substr(0,4) + "]";
-            ROS_WARN("[real] V%zu 新路径 %d->%d len=%.2f | typeAtS倒车段=%s | 几何倒车段=%s",
-                     i, v.current_slot, v.target_slot, L,
-                     tagS.empty() ? "无" : tagS.c_str(), geoS.empty() ? "无" : geoS.c_str());
-        }
         std::vector<sandbox_msgs::Trajectory> trajs;
         std::vector<bool> hold;
         rollWorldModel(rb_horizon_, trajs, hold);
+
         const ros::Time now = ros::Time::now();
-        // 安全→hold:PP 走时间跟踪不再听 coord_speed,故急停/动捕失联/硬护栏改由"发单点 hold 轨迹"停车。
         const double tnow = now.toSec();
-        const std::vector<bool> guard = realHardGuard();
-        for (size_t i = 0; i < trajs.size(); ++i) {
-            const bool stale = cfg_.real_pose_timeout > 0.0 &&
-                               (tnow - rb_last_seen_[i]) > cfg_.real_pose_timeout;
-            if (rb_estop_ || stale || guard[i]) hold[i] = true;   // 安全触发→该车 hold(控制器 idle)
+        std::vector<bool> guard(trajs.size(), false);
+        if (cfg_.real_mode) {
+            guard = realHardGuard();
         }
-        visualization_msgs::MarkerArray arr;             // 推演轨迹可视化
+
+        visualization_msgs::MarkerArray arr;
         for (size_t i = 0; i < trajs.size(); ++i) {
-            if (!real_pose_ok_[i]) continue;             // 未就位的车不发(看门狗已摁停)
+            visualization_msgs::Marker del;
+            del.header.frame_id = pp_.frame_id;
+            del.header.stamp = now;
+            del.ns = "horizon_traj";
+            del.id = static_cast<int>(i);
+            del.action = visualization_msgs::Marker::DELETE;
+            arr.markers.push_back(del);
+
+            const VehicleAgent& v = agents_[i];
+
+            if (v.mode == VehicleMode::DWELL || v.dwell_remaining > 1e-6) {
+                if (i < traj_pubs_.size()) {
+                    sandbox_msgs::Trajectory hold;
+                    hold.target = static_cast<int>(i);
+                    hold.header.frame_id = "world";
+                    hold.header.stamp = now;
+
+                    const RoughWp p = poseForCollision(v, v.path_s);
+                    sandbox_msgs::TrajectoryPoint tp;
+                    tp.x = p.x;
+                    tp.y = p.y;
+                    tp.yaw = p.theta;
+                    tp.velocity = 0.0;
+                    tp.time = 0.0;
+                    hold.points.push_back(tp);
+
+                    traj_pubs_[i].publish(hold);
+            }
+
+        continue;
+}
+
+            if (cfg_.real_mode && !real_pose_ok_[i]) continue;
+
+            const bool stale = cfg_.real_mode && cfg_.real_pose_timeout > 0.0 &&
+                               (tnow - rb_last_seen_[i]) > cfg_.real_pose_timeout;
+            if (rb_estop_ || stale || guard[i]) hold[i] = true;
+
             trajs[i].header.stamp = now;
-            // RViz:把推演 5s 轨迹画成该车颜色的 LINE_STRIP(让你看到控制器在跟什么)。
+            if (hold[i] && !trajs[i].points.empty()) {
+                trajs[i].points.resize(1);
+            }
+
             visualization_msgs::Marker m;
-            m.header.frame_id = pp_.frame_id; m.header.stamp = now;
-            m.ns = "horizon_traj"; m.id = (int)i;
+            m.header.frame_id = pp_.frame_id;
+            m.header.stamp = now;
+            m.ns = "horizon_traj";
+            m.id = static_cast<int>(i);
             m.type = visualization_msgs::Marker::LINE_STRIP;
             m.action = visualization_msgs::Marker::ADD;
-            m.pose.orientation.w = 1.0; m.scale.x = 0.02;
-            m.color = agents_[i].color; m.color.a = 0.9;
+            m.pose.orientation.w = 1.0;
+            m.scale.x = 0.02;
+            m.color = agents_[i].color;
+            m.color.a = 0.9;
             for (const auto& p : trajs[i].points) {
-                geometry_msgs::Point gp; gp.x = p.x; gp.y = p.y; gp.z = 0.09;
+                geometry_msgs::Point gp;
+                gp.x = p.x;
+                gp.y = p.y;
+                gp.z = 0.09;
                 m.points.push_back(gp);
             }
             arr.markers.push_back(m);
-            if (hold[i] && !trajs[i].points.empty())     // 静止特例:只留首点 → 控制器认作 hold
-                trajs[i].points.resize(1);
-            traj_pubs_[i].publish(trajs[i]);
+
+            if (i < traj_pubs_.size()) {
+                traj_pubs_[i].publish(trajs[i]);
+            }
         }
         if (!arr.markers.empty()) horizon_marker_pub_.publish(arr);
     }
 
-    // ───────── 一次性整条轨迹发布(纯盲跟,先打通链路) ─────────
-    // 对接 CollabPlanner 原版 pure_pursuit:控制器收到 /traj_i 后按轨迹 time 自主跟踪到终点,
-    // 既不听 coord_speed、也不需重发。故 start 后只推演全程一次,把每车整条时间参数化轨迹
-    // (time累计 / x / y / yaw / velocity带符号) latch 发出——发送端约定与 collab_node::SendTrajectory
-    // 完全一致(time=t, velocity=v带符号, yaw=theta)。中途不做多车错峰,依赖 8 条路径本身预约无冲突。
-    // 返回 true=所有有路径的车都已发(可结束);false=尚有就位车没发完,下拍继续补发(动捕晚到的车)。
     bool publishFullTrajectories() {
         std::vector<sandbox_msgs::Trajectory> trajs;
         std::vector<bool> hold;
@@ -489,14 +508,14 @@ private:
             if (!targetEnabled(static_cast<int>(i))) continue;
             if (agents_[i].track.empty()) continue;      // 无路径的车不计入(不卡总进度)
             if (one_shot_done_[i]) continue;             // 已发过的车不重发(latched 已在控制器手上)
-            if (!real_pose_ok_[i]) {                     // 动捕未就位 → 这辆暂不发,标记未完成下拍补
+            if (cfg_.real_mode && !real_pose_ok_[i]) {                     // 动捕未就位 → 这辆暂不发,标记未完成下拍补
                 ROS_WARN_THROTTLE(1.0, "[real][one_shot] V%zu 动捕未就位 → 暂不发轨迹(就位后补发)", i);
                 all_done = false;
                 continue;
             }
             trimTrailingStationary(trajs[i]);            // 裁掉到点后的尾部静止点,只留一个停止点
             trajs[i].header.stamp = now;
-            traj_pubs_[i].publish(trajs[i]);             // latch 发一次,控制器自主跟到底
+            if (i < traj_pubs_.size()) traj_pubs_[i].publish(trajs[i]);             // latch 发一次,控制器自主跟到底
             one_shot_done_[i] = true;
             logFullTraj(i, trajs[i]);
             // RViz:整条轨迹画成该车颜色 LINE_STRIP(ns=horizon_traj,沿用现有显示)
@@ -526,7 +545,7 @@ private:
         int sent = 0;
         for (size_t i = 0; i < agents_.size(); ++i) {
             if (!targetEnabled(static_cast<int>(i))) continue;
-            if (!real_pose_ok_[i]) continue;          // 没真实位姿就别发垃圾点
+            if (cfg_.real_mode && !real_pose_ok_[i]) continue;          // 没真实位姿就别发垃圾点
             sandbox_msgs::Trajectory t;
             t.target = (int)i; t.header.frame_id = "world"; t.header.stamp = now;
             sandbox_msgs::TrajectoryPoint p;
@@ -1108,55 +1127,42 @@ private:
     }
 
     void tick(const ros::TimerEvent&) {
-        // 固定 dt(确定性,草履虫工程落地版§11.12/§19):每 tick 严格前进一个仿真步，
-        // 与墙上时钟解耦——同种子同输入必得同输出。配合 10Hz 控制频率(汇报版§1)，
-        // 单 tick 计算预算 100ms 充裕、timer 不积压，步长恒定 → 不再出现"嗖一下"瞬移。
-        // (旧 real-dt clamp 是把"积压连发跳"换成"单帧3倍跳"的治标做法，已弃用。)
         const double dt = 1.0 / pp_.update_rate;
         ++tick_count_;
         sim_time_ += dt;
 
-        // 实车模式:三件套与 sim 逐字节一致,仅把 advanceVehicles(积分+硬护栏)换成
-        // realAdvance(读 /object 设 path_s + 复刻到库→DWELL),并发 /traj_i + /coord_speed_i。
-        
-        if (cfg_.real_mode) {       //实车模式下
-            // 摆位阶段:按 Enter(/rb_start)前不推进,只刷 RViz + 播报动捕到位情况。
-            // 受不了一上来就跑 → 手动摆好、确认 RViz 8 车都到位,再按 Enter 开跑。
-            if (!rb_started_) {         // 摆位置阶段
+        if (cfg_.real_mode) {
+            if (!rb_started_) {
                 marker_pub_->publish(agents_, rule_engine_->conflicts());
                 publishRealTrailMarkers();
                 logPlacementStatus();
                 return;
             }
-            if (rb_one_shot_traj_) {    //一次性规划完成
-                // 一次性整条轨迹(纯盲跟,先打通链路):start 后推演全程发一次 latch,控制器自主跟到底。
-                // 急停边沿:按下→全车发单点 hold 停;解除→从当前真实位置重推全程重发(见各函数注释)。
-                if (rb_estop_ && !rb_estop_prev_)      publishHoldAll();
+
+            if (rb_one_shot_traj_) {
+                if (rb_estop_ && !rb_estop_prev_) publishHoldAll();
                 else if (!rb_estop_ && rb_estop_prev_) resumeFromEstop();
                 rb_estop_prev_ = rb_estop_;
 
                 if (!rb_estop_) {
                     if (!one_shot_published_) one_shot_published_ = publishFullTrajectories();
-                    updateDwellAndTasks(dt);   // 协调状态机仅在非急停时推进(急停冻结)
+                    updateDwellAndTasks(dt);
                     rule_engine_->decide(agents_, dt);
                 }
-                realAdvance(dt);               // /object→path_s:急停时也同步,保证解除时从真实位置重推
-                logAgentStatus();              // 该记录的状态日志照记(mode/action/path_s/speed 变化触发)
+                realAdvance(dt);
+                logAgentStatus();
                 marker_pub_->publish(agents_, rule_engine_->conflicts());
                 publishRealTrailMarkers();
                 return;
             }
-            // ── 以下为 AD 滚动时域(~one_shot_traj:=false 时启用,保留备用)──
-            updateDwellAndTasks(dt);          // 原样:DWELL倒计时/到点派活/预测错峰
-            rule_engine_->decide(agents_, dt);// 原样:全序门控/避让
-            
-            realAdvance(dt);                  // /object→path_s + 到库→DWELL(复刻 advanceVehicles 705-714)
-            if (tick_count_ % 5 == 0) runDeadlockRecovery();
-            // AD 滚动时域:每 rb_horizon_refresh_ 拍重新推演未来 rb_horizon_ 秒,发时间参数化 /traj_i。
-            if (tick_count_ % rb_horizon_refresh_ == 0) publishHorizon();
 
-            publishRealOutputs(dt);           // /coord_speed_i + coord_state(轨迹改由 publishHorizon 发)
-            marker_pub_->publish(agents_, rule_engine_->conflicts());  // RViz 仍可视化
+            updateDwellAndTasks(dt);
+            rule_engine_->decide(agents_, dt);
+            realAdvance(dt);
+            if (tick_count_ % 5 == 0) runDeadlockRecovery();
+            if (tick_count_ % rb_horizon_refresh_ == 0) publishHorizon();
+            publishRealOutputs(dt);
+            marker_pub_->publish(agents_, rule_engine_->conflicts());
             publishRealTrailMarkers();
             return;
         }
@@ -1164,14 +1170,19 @@ private:
         updateDwellAndTasks(dt);
         rule_engine_->decide(agents_, dt);
         advanceVehicles(dt);
-        if (tick_count_ % 5 == 0) runDeadlockRecovery();  // C:死锁恢复(实时模式也启用)
+        if (tick_count_ % 5 == 0) runDeadlockRecovery();
+
+        if (rb_one_shot_traj_) {
+            if (!one_shot_published_) one_shot_published_ = publishFullTrajectories();
+        } else if (tick_count_ % rb_horizon_refresh_ == 0) {
+            publishHorizon();
+        }
+
         logAgentStatus();
         logStuckDiagnostics();
         marker_pub_->publish(agents_, rule_engine_->conflicts());
-        publishSimTrackMarkers();   // A方案:RViz 画每车完整 track 轨迹(车色 LINE_STRIP)
     }
 
-    // A方案:把每辆车的完整固定路径画成车色 LINE_STRIP(ns=sim_track),让你在 RViz 看 8 条轨迹。
     void publishSimTrackMarkers() {
         visualization_msgs::MarkerArray arr;
         for (size_t i = 0; i < agents_.size(); ++i) {
@@ -1264,7 +1275,7 @@ private:
          rb_horizon_, rb_horizon_refresh_);
         // 一次性整条轨迹模式(默认开):start 后推演全程发一次 latch,对接原版 pure_pursuit 按时间跟踪。
         
-        ros::param::param("~one_shot_traj", rb_one_shot_traj_, rb_one_shot_traj_);
+        rb_one_shot_traj_ = cfg_.one_shot_traj;
         ros::param::param("~full_horizon", rb_full_horizon_, rb_full_horizon_);
         ROS_WARN("[real] 轨迹发布模式: %s (full_horizon=%.0fs)",
                  rb_one_shot_traj_ ? "一次性整条/纯盲跟" : "AD滚动时域", rb_full_horizon_);
@@ -1440,7 +1451,7 @@ private:
         for (size_t i = 0; i < agents_.size(); ++i) {
             VehicleAgent& v = agents_[i];
             if (v.mode != VehicleMode::ACTIVE || v.track.empty()) continue;
-            if (!real_pose_ok_[i]) continue;  // 动捕还没看到这辆 → 别拿 (0,0) 投影出垃圾 path_s
+            if (cfg_.real_mode && !real_pose_ok_[i]) continue;  // 动捕还没看到这辆 → 别拿 (0,0) 投影出垃圾 path_s
             if (rb_track_gen_[i] != v.path_gen) {  // 新任务/新路径 → path_s 归零
                 rb_track_gen_[i] = v.path_gen;
                 rb_prev_path_s_[i] = 0.0;
@@ -1490,7 +1501,7 @@ private:
             return forklift_planner::multi_vehicle::makeBody(p, mp_, m);
         };
         for (size_t i = 0; i < agents_.size(); ++i) {
-            if (!real_pose_ok_[i]) continue;
+            if (cfg_.real_mode && !real_pose_ok_[i]) continue;
             const auto bi = realBody(i);
             for (size_t j = i + 1; j < agents_.size(); ++j) {
                 if (!real_pose_ok_[j]) continue;

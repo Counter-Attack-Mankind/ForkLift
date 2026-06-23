@@ -1,4 +1,4 @@
-﻿#include "forklift_planner/multi_vehicle/multi_vehicle_config.h"
+#include "forklift_planner/multi_vehicle/multi_vehicle_config.h"
 
 #include <XmlRpcValue.h>
 
@@ -45,6 +45,7 @@ MultiVehicleConfig MultiVehicleConfig::fromROSParam(ros::NodeHandle& nh) {
     nh.param(ns + "rolling_refresh_period", c.rolling_refresh_period,
              c.rolling_refresh_period);
     nh.param(ns + "real_mode", c.real_mode, c.real_mode);
+    nh.param(ns + "one_shot_traj", c.one_shot_traj, c.one_shot_traj);
     nh.param(ns + "real_pose_timeout", c.real_pose_timeout, c.real_pose_timeout);
     nh.param(ns + "real_arrive_tol", c.real_arrive_tol, c.real_arrive_tol);
     nh.param(ns + "real_emergency_margin", c.real_emergency_margin, c.real_emergency_margin);

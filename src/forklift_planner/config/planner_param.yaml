@@ -1,4 +1,4 @@
-﻿forklift_planner:
+forklift_planner:
   # 单车运动模型参数
   vehicle_speed:    0.20   # m/s，单车参考速度
   stop_duration:    2.0    # s，泊车点等待时间
@@ -56,6 +56,7 @@
 
     # 实车模式：true 时读取 /object，发布 /traj_i 与 /coord_speed_i
     real_mode: false
+    one_shot_traj: false        # true=一次性规划，false=滚动时域
 
     # 前瞻预测参数
     prediction_horizon: 10.0
