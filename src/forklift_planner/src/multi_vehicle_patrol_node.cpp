@@ -103,7 +103,7 @@ public:
             return;  // 实车模式不走 batch
         }
 
-        // 无头批处理快速回归:~batch_ticks>0 时不建实时 timer,由 main 调 runBatch 狂跑。
+        // 1. 无头批处理快速回归:~batch_ticks>0 时不建实时 timer,由 main 调 runBatch 狂跑。
         // 也支持 ~batch_minutes(按仿真分钟换算成拍数,更直观)。
         ros::NodeHandle pnh("~");
         int batch_ticks = 0;
@@ -119,6 +119,8 @@ public:
                      cfg_batch_ticks_ / (pp_.update_rate * 60.0));
             return;  // 不建 timer
         }
+
+        // 2. ROS实时模式，创建timer，按照步长调用tick()函数
 
         timer_ = nh_.createTimer(ros::Duration(1.0 / pp_.update_rate),
                                  &MultiVehiclePatrolNode::tick, this);
@@ -1126,63 +1128,70 @@ private:
         }
     }
 
+    //==================== 最重要的节拍函数======================================
     void tick(const ros::TimerEvent&) {
-        const double dt = 1.0 / pp_.update_rate;
-        ++tick_count_;
-        sim_time_ += dt;
+        const double dt = 1.0 / pp_.update_rate;        //控制周期与仿真系统推移周期一致
+        ++tick_count_;          //记录系统运行了多少隔周期
+        sim_time_ += dt;        //仿真时间增加一个固定时间步长
 
+
+        // 1. 实车模式---未摆放好姿态模式
         if (cfg_.real_mode) {
             if (!rb_started_) {
-                marker_pub_->publish(agents_, rule_engine_->conflicts());
-                publishRealTrailMarkers();
-                logPlacementStatus();
+                marker_pub_->publish(agents_, rule_engine_->conflicts());   //发布车辆、地图
+                publishRealTrailMarkers();  //发布真实车身尾迹
+                logPlacementStatus();       //打印摆车状态
                 return;
             }
 
+        //2. 实车模式---选择一次性发布完整轨迹
             if (rb_one_shot_traj_) {
-                if (rb_estop_ && !rb_estop_prev_) publishHoldAll();
-                else if (!rb_estop_ && rb_estop_prev_) resumeFromEstop();
+                if (rb_estop_ && !rb_estop_prev_) publishHoldAll();         //刚刚进入急停，给所有车发单点轨迹
+                else if (!rb_estop_ && rb_estop_prev_) resumeFromEstop();   //刚刚解除急停，就从当前位置重新发轨迹
                 rb_estop_prev_ = rb_estop_;
 
-                if (!rb_estop_) {
+                if (!rb_estop_) {               //若没有急停
                     if (!one_shot_published_) one_shot_published_ = publishFullTrajectories();
-                    updateDwellAndTasks(dt);
+                    updateDwellAndTasks(dt);        //检测到没有发送轨迹，一次性发布整条轨迹
                     rule_engine_->decide(agents_, dt);
                 }
-                realAdvance(dt);
+                realAdvance(dt);        //根据真实车身位置重新定位
                 logAgentStatus();
                 marker_pub_->publish(agents_, rule_engine_->conflicts());
                 publishRealTrailMarkers();
                 return;
             }
 
-            updateDwellAndTasks(dt);
-            rule_engine_->decide(agents_, dt);
-            realAdvance(dt);
-            if (tick_count_ % 5 == 0) runDeadlockRecovery();
-            if (tick_count_ % rb_horizon_refresh_ == 0) publishHorizon();
+        //3. 实车模式----滚动时域规划
+            updateDwellAndTasks(dt);    //更新任务---任务
+            rule_engine_->decide(agents_, dt);      //规则调度---决策
+            realAdvance(dt);        //  用真实位姿更新车辆状态---执行
+            if (tick_count_ % 5 == 0) runDeadlockRecovery();        //5*0.1=0.5s进行一次死锁检测
+            if (tick_count_ % rb_horizon_refresh_ == 0) publishHorizon();   //20*0.1=2s发布新的轨迹
             publishRealOutputs(dt);
             marker_pub_->publish(agents_, rule_engine_->conflicts());
             publishRealTrailMarkers();
             return;
         }
 
+        //4. 仿真模式-----一次性规划完成
         updateDwellAndTasks(dt);
         rule_engine_->decide(agents_, dt);
         advanceVehicles(dt);
         if (tick_count_ % 5 == 0) runDeadlockRecovery();
 
-        if (rb_one_shot_traj_) {
+        if (rb_one_shot_traj_) {    
             if (!one_shot_published_) one_shot_published_ = publishFullTrajectories();
-        } else if (tick_count_ % rb_horizon_refresh_ == 0) {
+        }
+        //5. 仿真模式-----滚动时域规划完成 0.1*20=2s
+        else if (tick_count_ % rb_horizon_refresh_ == 0) {
             publishHorizon();
         }
-
         logAgentStatus();
         logStuckDiagnostics();
         marker_pub_->publish(agents_, rule_engine_->conflicts());
     }
-
+    //===========================================================================
     void publishSimTrackMarkers() {
         visualization_msgs::MarkerArray arr;
         for (size_t i = 0; i < agents_.size(); ++i) {
@@ -2059,12 +2068,14 @@ int main(int argc, char** argv) {
     std::setlocale(LC_ALL, "");
     ros::init(argc, argv, "multi_vehicle_patrol_node");
     MultiVehiclePatrolNode node;
+
     if (node.batchMode()) {
         // 无头快速回归:狂跑后退出。返回码 1=出现碰撞,0=干净(便于脚本判定)。
         const bool collided = node.runBatch(node.batchTicks());
         ros::shutdown();
         return collided ? 1 : 0;
     }
+
     ros::AsyncSpinner spinner(1);
     spinner.start();
     ros::waitForShutdown();

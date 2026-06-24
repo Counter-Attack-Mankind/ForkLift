@@ -218,6 +218,29 @@ TaskPlanCache TaskAllocator::makeTaskPlan(int src_id, int target_id) const {
     return out;
 }
 
+TaskPlanCache TaskAllocator::makeTaskPlanFromPose(const VehicleAgent& vehicle,
+                                                  int target_id) const {
+    TaskPlanCache out;
+    if (target_id == vehicle.current_slot) {
+        out.reject_reason = TaskRejectReason::SAME_SLOT;
+        return out;
+    }
+
+    const Slot& src_slot = map_.slots().at(vehicle.current_slot);
+    const Slot& target = map_.slots().at(target_id);
+    const RoughWp p = vehicleCurrentPose(vehicle);
+    double theta = p.theta;
+    if (!vehicle.track.empty() &&
+        vehicle.track.typeAtS(std::min(vehicle.path_s, vehicle.track.length())) == WpType::REVERSE) {
+        theta = normAngle(theta + kPi);
+    }
+
+    out.path = generator_.generateFromPose(p.x, p.y, theta, target, &out.info);
+    out.reject_reason = validatePath(out.path, out.info, src_slot, target);
+    out.valid = out.reject_reason == TaskRejectReason::NONE;
+    return out;
+}
+
 void TaskAllocator::buildCache() {
     const int n = static_cast<int>(map_.slots().size());
     task_cache_.assign(n * n, TaskPlanCache{});
@@ -551,7 +574,11 @@ bool TaskAllocator::tryPlan(VehicleAgent& vehicle, int target,
     if (target == vehicle.current_slot) return false;
 
     TaskPlanCache plan;
-    if (cfg_.precompute_task_filter) {
+    const bool continue_from_current_pose = !vehicle.track.empty();
+    if (continue_from_current_pose) {
+        plan = makeTaskPlanFromPose(vehicle, target);
+        if (!plan.valid) return false;
+    } else if (cfg_.precompute_task_filter) {
         const TaskPlanCache& cached = cacheAt(vehicle.current_slot, target);
         if (!cached.valid) return false;
         plan = cached;

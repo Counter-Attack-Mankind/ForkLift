@@ -5,13 +5,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "forklift_map/map_param.h"
 #include "forklift_map/map_types.h"
-#include "forklift_map/forklift_map.h"/
+#include "forklift_map/forklift_map.h"
 #include "forklift_map/common/clothoid.h"  // 与规划器共用的曲率连续拐弯
 
 // ─── color helpers ────────────────────────────────────────────────────────────
@@ -31,6 +33,8 @@ namespace Color {
     static auto kSlotEdge      = hex(0x558B2F);          // 货位轮廓      深绿描边（灰底上可见）
     static auto kBoundary      = hex(0xBFBFBF);          // 边界线        浅灰（黑底上可见）
     static auto kLane          = hex(0xFFD400);          // 车道中心线    黄（黑底黄线）
+    static auto kSlotPoseArrow = hex(0x00E5FF);          // 货位朝向箭头  青色
+    static auto kSlotPoseText  = hex(0xFFFFFF);          // 货位位姿文字  白色
 }
 
 // ─── geometry_msgs::Point helper ─────────────────────────────────────────────
@@ -112,6 +116,24 @@ static void addLineStrip(visualization_msgs::MarkerArray& arr,
 }
 
 // Camera-facing text (slot number)
+// ARROW from slot origin to dock heading direction.
+static void addArrow(visualization_msgs::MarkerArray& arr,
+                     const std::string& frame, const std::string& ns, int id,
+                     double x0, double y0, double z,
+                     double theta, double length,
+                     double shaft_diameter, double head_diameter,
+                     const std_msgs::ColorRGBA& col) {
+    auto m = baseMarker(frame, ns, id);
+    m.type = visualization_msgs::Marker::ARROW;
+    m.points.push_back(pt(x0, y0, z));
+    m.points.push_back(pt(x0 + length * std::cos(theta),
+                          y0 + length * std::sin(theta), z));
+    m.scale.x = shaft_diameter;
+    m.scale.y = head_diameter;
+    m.scale.z = head_diameter * 1.4;
+    m.color = col;
+    arr.markers.push_back(m);
+}
 static void addText(visualization_msgs::MarkerArray& arr,
                     const std::string& frame, const std::string& ns, int id,
                     double x, double y, double z, double height,
@@ -199,6 +221,7 @@ public:
         // map_param.yaml is loaded into the global /forklift_map namespace.
         ros::NodeHandle param_nh;
         param_nh.param("forklift_map/show_slot_ids", show_slot_ids_, true);
+        param_nh.param("forklift_map/show_slot_poses", show_slot_poses_, true);
 
         // latched publisher - new RViz subscribers get the map immediately
         pub_ = nh_.advertise<visualization_msgs::MarkerArray>(
@@ -223,6 +246,7 @@ private:
     visualization_msgs::MarkerArray arr_;
     int next_id_ = 0;
     bool show_slot_ids_ = true;
+    bool show_slot_poses_ = true;
 
     int newId() { return next_id_++; }
 
@@ -327,6 +351,20 @@ private:
                 addText(arr_, frame_, "slot_ids", newId(),
                         r.x + r.w * 0.5, r.y + r.h * 0.5, z + 0.010,
                         0.070, std::to_string(s.id), hex(0x102008));
+            }
+            if (show_slot_poses_) {
+                const double arrow_len = std::max(0.055, p.arrow_size);
+                addArrow(arr_, frame_, "slot_pose_arrow", newId(),
+                         s.cx, s.cy, z + 0.020, s.dock_theta,
+                         arrow_len, 0.010, 0.026, Color::kSlotPoseArrow);
+
+                std::ostringstream ss;
+                ss << std::fixed << std::setprecision(2)
+                   << "(" << s.cx << "," << s.cy << ") "
+                   << std::setprecision(0) << s.dock_theta * 180.0 / kPi << "deg";
+                addText(arr_, frame_, "slot_pose_text", newId(),
+                        s.cx, s.cy + 0.055 * ((std::sin(s.dock_theta) >= 0.0) ? 1.0 : -1.0),
+                        z + 0.030, 0.035, ss.str(), Color::kSlotPoseText);
             }
         }
     }

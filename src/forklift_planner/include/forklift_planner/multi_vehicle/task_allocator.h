@@ -70,6 +70,7 @@ public:
 
 private:
     TaskPlanCache makeTaskPlan(int src_id, int target_id) const;
+    TaskPlanCache makeTaskPlanFromPose(const VehicleAgent& vehicle, int target_id) const;
     TaskRejectReason validatePath(const RoughPath& path,
                                   const PathGenerationInfo& info,
                                   const Slot& src,

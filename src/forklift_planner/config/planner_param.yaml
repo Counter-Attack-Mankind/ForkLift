@@ -50,7 +50,7 @@ forklift_planner:
     conflict_margin: 0.04
 
     # 滚动轨迹与休眠配置
-    dwell_time: 20.0              # s，到达目标货位后的休眠/等待时间
+    dwell_time: 5.0               # s，到达目标货位后的休眠/等待时间
     rolling_horizon: 10.0         # s，每次生成未来多长时间的轨迹
     rolling_refresh_period: 2.0   # s，每隔多久重新计算并覆盖发布轨迹
 
