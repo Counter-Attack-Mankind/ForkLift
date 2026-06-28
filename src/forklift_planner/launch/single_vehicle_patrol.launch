@@ -10,6 +10,7 @@
 
   <!-- Override to a single simulated vehicle. -->
   <param name="/forklift_planner/multi_vehicle/vehicle_count" value="1"/>
+  <param name="/forklift_planner/multi_vehicle/show_paths" value="false"/>
   <rosparam subst_value="true" param="/forklift_planner/multi_vehicle/start_slots">[$(arg start_slot)]</rosparam>
   <rosparam subst_value="true" param="/forklift_planner/multi_vehicle/target_slots">[$(arg target_slot)]</rosparam>
   <param name="/forklift_planner/multi_vehicle/real_mode" value="false"/>

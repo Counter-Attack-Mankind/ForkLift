@@ -418,6 +418,7 @@ private:
     void publishHorizon() {
         std::vector<sandbox_msgs::Trajectory> trajs;
         std::vector<bool> hold;
+        
         rollWorldModel(rb_horizon_, trajs, hold);
 
         const ros::Time now = ros::Time::now();
@@ -1178,11 +1179,15 @@ private:
         updateDwellAndTasks(dt);
         rule_engine_->decide(agents_, dt);
         advanceVehicles(dt);
+
+
         if (tick_count_ % 5 == 0) runDeadlockRecovery();
 
         if (rb_one_shot_traj_) {    
             if (!one_shot_published_) one_shot_published_ = publishFullTrajectories();
         }
+
+
         //5. 仿真模式-----滚动时域规划完成 0.1*20=2s
         else if (tick_count_ % rb_horizon_refresh_ == 0) {
             publishHorizon();
@@ -1191,7 +1196,10 @@ private:
         logStuckDiagnostics();
         marker_pub_->publish(agents_, rule_engine_->conflicts());
     }
+    
     //===========================================================================
+
+
     void publishSimTrackMarkers() {
         visualization_msgs::MarkerArray arr;
         for (size_t i = 0; i < agents_.size(); ++i) {
