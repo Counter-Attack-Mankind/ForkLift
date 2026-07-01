@@ -31,11 +31,14 @@ std::string slotLabel(const ForkliftMap& map, int id) {
 
 }  // namespace
 
+
+//=======================================（构造函数，用于初始化）========================
 TaskAllocator::TaskAllocator(const MapParam& mp, const PlannerParam& pp,
                              const MultiVehicleConfig& cfg,
                              const ForkliftMap& map,
                              PathGenerator& generator)
-    : mp_(mp), pp_(pp), cfg_(cfg), map_(map), generator_(generator) {
+    : mp_(mp), pp_(pp), cfg_(cfg), map_(map), generator_(generator)
+{
     const int n = static_cast<int>(map_.slots().size());
     target_visit_counts_.assign(n, 0);
     edge_visit_counts_.assign(n * n, 0);
@@ -69,6 +72,7 @@ const TaskPlanCache& TaskAllocator::cacheAt(int src, int target) const {
     return task_cache_[src * n + target];
 }
 
+//===============================（路径合法性生成检查）================================
 bool TaskAllocator::poseInSlotSweep(const RoughWp& pose,
                                     const Slot& slot) const {
     const double ax = slot.dock_x();
@@ -202,6 +206,8 @@ TaskRejectReason TaskAllocator::validatePose(const RoughWp& pose,
     }
     return TaskRejectReason::NONE;
 }
+
+//===============================================（任务生成）=============================
 
 TaskPlanCache TaskAllocator::makeTaskPlan(int src_id, int target_id) const {
     TaskPlanCache out;
@@ -574,7 +580,10 @@ bool TaskAllocator::tryPlan(VehicleAgent& vehicle, int target,
     if (target == vehicle.current_slot) return false;
 
     TaskPlanCache plan;
-    const bool continue_from_current_pose = !vehicle.track.empty();
+    const bool continue_from_current_pose =
+        !vehicle.track.empty() &&
+        vehicle.mode == VehicleMode::ACTIVE &&
+        vehicle.path_s < vehicle.track.length() - 1e-6;
     if (continue_from_current_pose) {
         plan = makeTaskPlanFromPose(vehicle, target);
         if (!plan.valid) return false;
@@ -755,6 +764,26 @@ bool TaskAllocator::assignNextTask(VehicleAgent& vehicle,
         return false;
     }
     int target = chooseNextTarget(vehicle, all, prefer_no_arc);
+    if (vehicle.task_count == 0 &&
+        vehicle.id >= 0 &&
+        vehicle.id < static_cast<int>(cfg_.target_slots.size())) {
+        const int pt = cfg_.target_slots[vehicle.id];
+        const bool target_in_range =
+            pt >= 0 && pt < static_cast<int>(map_.slots().size());
+        if (target_in_range && pt != vehicle.current_slot &&
+            !slotReservedByOther(vehicle, all, pt) &&
+            planAvailable(vehicle, pt, prefer_no_arc)) {
+            target = pt;
+        } else if (pt >= 0 && (!target_in_range || pt != vehicle.current_slot)) {
+            const std::string target_label =
+                target_in_range ? slotLabel(map_, pt)
+                                : ("slot " + std::to_string(pt));
+            ROS_WARN("[multi_patrol] V%d preset first target %s is unavailable "
+                     "from %s; choosing an automatic target instead",
+                     vehicle.id, target_label.c_str(),
+                     slotLabel(map_, vehicle.current_slot).c_str());
+        }
+    }
     if (target >= 0 && tryPlan(vehicle, target, prefer_no_arc)) {
         return true;
     }

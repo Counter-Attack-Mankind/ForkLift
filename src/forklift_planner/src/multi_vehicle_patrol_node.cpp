@@ -363,26 +363,36 @@ private:
     // (x,y,yaw,带符号速度,time)。这条轨迹运动学完备(模型自带曲率限速/加减速/停止/倒车换向过零),
     // 位置序列隐含方向→控制器纯跟踪即可,不需 coord_speed 符号/typeAtS 那套。每周期刷新=滚动时域。
     // hold[i]=true 表示该车整段不动(静止特例)→ 控制器 idle 不控制。
+
     void rollWorldModel(double horizon, std::vector<sandbox_msgs::Trajectory>& out,
                         std::vector<bool>& hold) {
-        const double dt = 1.0 / pp_.update_rate;
-        const int H = std::max(1, (int)std::lround(horizon / dt));
+
+        const double dt = 1.0 / pp_.update_rate;            //系统每触发一次，就向前推进dt时间
+        const int H = std::max(1, (int)std::lround(horizon / dt));      //四舍五入决定仿真步数，但至少模拟1步
+
+        //=====（初始化轨迹，全部置空并且默认车辆均为静止状态）===========
         const size_t n = agents_.size();
         out.assign(n, sandbox_msgs::Trajectory{});
         hold.assign(n, true);
+        //初始化轨迹，所有离散点中的目标点按序排列，并且坐标系设为世界坐标系
         for (size_t i = 0; i < n; ++i) { out[i].target = (int)i; out[i].header.frame_id = "world"; }
 
-        const std::vector<VehicleAgent> sa = agents_;          // 快照(精确还原,对真实零影响)
-        const auto sr = rule_engine_->snapshot();
-        const auto sl = allocator_->snapshot();
-        const bool prev = sim_mode_;
-        sim_mode_ = true;
+        //===========（状态快照与回滚）============
+        const std::vector<VehicleAgent> sa = agents_;    //（将Agents通过拷贝构造函数给sa，sa设为const，后续仅改变备份的agents，对显示不产生影响）  
+        const auto sr = rule_engine_->snapshot();       //保存规则引擎状态
+        const auto sl = allocator_->snapshot();         //保存任务分配器状态
+        const bool prev = sim_mode_;                    //保存现在模式（仿真或是实际）
+        sim_mode_ = true;       //切换到仿真模式，因为现在属于提前规划，必须视为仿真
+
+        //=========（创建匿名函数recored，用来记录当前车辆状态，并每拍给每辆车生成一个TrajPoint）========
         auto record = [&](int s) {
             for (size_t i = 0; i < n; ++i) {
-                const VehicleAgent& v = agents_[i];
-                const RoughWp p = poseForCollision(v, v.path_s);
+                const VehicleAgent& v = agents_[i];         //对每辆车都记录一次当前状态，v是agents_[i] 的只读引用
+                const RoughWp p = poseForCollision(v, v.path_s);    //根据车辆v当前走到路径上的距离 path_s，求它当前在地图里的姿态
                 // 几何判前进/倒车(用户判据):存的航向(=车头)与路径切向(=前进方向)反向→倒车。
                 // 不靠 typeAtS 标签(可能没标对)。前进段速度取正、倒车段取负——就这么简单。
+                
+                //====判断是否倒车=====
                 bool rev = false;
                 if (!v.track.empty()) {
                     const double L = v.track.length(), ds = 0.05;
@@ -399,13 +409,19 @@ private:
                 if (v.current_speed > 1e-3) hold[i] = false;   // 整段都不动才算 hold
             }
         };
+
+        //=====（将刚才判断记录的，作为预测的第0个点）====
         record(0);
+
+        //开始向未来预测H步长，H = 预测时间/dt
         for (int s = 1; s <= H; ++s) {
             updateDwellAndTasks(dt);
             rule_engine_->decide(agents_, dt);
             advanceVehicles(dt);
             record(s);
         }
+
+        //将沙盒预测造成所有的改动恢复
         agents_ = sa;
         rule_engine_->restore(sr);
         allocator_->restore(sl);
@@ -419,7 +435,9 @@ private:
         std::vector<sandbox_msgs::Trajectory> trajs;
         std::vector<bool> hold;
         
+        // =======世界模型推演，传入（预测时长，预测得到每辆车未来轨迹，预测得到每辆车未来是否保持静止）=============
         rollWorldModel(rb_horizon_, trajs, hold);
+
 
         const ros::Time now = ros::Time::now();
         const double tnow = now.toSec();
@@ -428,6 +446,7 @@ private:
             guard = realHardGuard();
         }
 
+          //==================（对每辆车先在Rviz中删除旧轨迹）==========================
         visualization_msgs::MarkerArray arr;
         for (size_t i = 0; i < trajs.size(); ++i) {
             visualization_msgs::Marker del;
@@ -440,6 +459,7 @@ private:
 
             const VehicleAgent& v = agents_[i];
 
+            // ========（若车辆正在休眠，则发布单点静止轨迹，不刷新轨迹）=============
             if (v.mode == VehicleMode::DWELL || v.dwell_remaining > 1e-6) {
                 if (i < traj_pubs_.size()) {
                     sandbox_msgs::Trajectory hold;
@@ -461,9 +481,11 @@ private:
 
         continue;
 }
-
+            // ============（在实车条件下，若车辆位置摆放不正确，则不发布指令）========================
             if (cfg_.real_mode && !real_pose_ok_[i]) continue;
 
+
+            // ============（若车辆急停、超时、保护，则轨迹退化为单点）========================
             const bool stale = cfg_.real_mode && cfg_.real_pose_timeout > 0.0 &&
                                (tnow - rb_last_seen_[i]) > cfg_.real_pose_timeout;
             if (rb_estop_ || stale || guard[i]) hold[i] = true;
@@ -473,6 +495,7 @@ private:
                 trajs[i].points.resize(1);
             }
 
+            //=================（画新的Rviz轨迹，并发布轨迹给控制器）=======================
             visualization_msgs::Marker m;
             m.header.frame_id = pp_.frame_id;
             m.header.stamp = now;
@@ -597,35 +620,50 @@ private:
                  reached ? "" : "  ⚠ 末点仍在动:full_horizon 太短,加大 ~full_horizon");
     }
 
+    //==============《任务指派与路径生成函数》===================================
     void updateDwellAndTasks(double dt) {
+
+        
         for (VehicleAgent& v : agents_) {
+
+            //*************** 1. 若该车未启用，则车状态一直置为STOP *******
             if (!targetEnabled(v.id)) {
                 v.action = VehicleAction::STOP;
                 v.requested_action = VehicleAction::STOP;
                 v.current_speed = 0.0;
                 continue;
             }
+
+            // ********2. 若该车状态为需要任务，则尝试指派任务 ************
             // NEED_TASK 的车每拍重试派活——分配可能因"当下所有路都与在途车对穿"而暂时失败,
             // 但别车一移动局面就变,必须重试,否则车永久饿死(实测 6 车卡死的根因之一)。
             if (v.mode == VehicleMode::NEED_TASK) {
-                allocator_->assignNextTask(v, agents_);
+                allocator_->assignNextTask(v, agents_);         //***关键任务指派函数和路径生成 ******/
                 continue;
             }
+
+
+            //********** 3.若车不为休眠状态，则直接跳过 *********************
             if (v.mode != VehicleMode::DWELL) continue;
 
+            //**********4.反之，若车在休眠状态，则停止动作，计算倒计睡眠时间，同时根据设置执行操作*/
             v.dwell_remaining = std::max(0.0, v.dwell_remaining - dt);
             v.action = VehicleAction::STOP;
             v.requested_action = VehicleAction::STOP;
             v.current_speed = 0.0;
-
+                    
+                //********* 4.1 若车已过睡眠时间，并且为一次性规划，则跳过不再派发任务 ******/
             if (v.dwell_remaining <= 1e-9) {
                 if (one_shot_) {        // 一次性 demo:到达目标后永久停,不再派活(8车各跑一程 A→B)
                     v.action = VehicleAction::STOP;
                     v.requested_action = VehicleAction::STOP;
                     continue;
                 }
+
+                //******** 4.2 若车已过睡眠时间，并且为不间断跑，则切换速度，并派发任务 ******/
                 v.loaded = !v.loaded;
                 allocator_->assignNextTask(v, agents_);
+                
                 // 前瞻预测性避免("提前预料到就避免"):若这次发车会在 H 内导致持续死锁,就**错峰**
                 // ——撤销发车、在车位再等一会(不堵路),让别车先过那段窄区,稍后再试。仅在真预测到
                 // 死锁时才扣(精准,非广撒网);连扣上限防极端饥饿。整块仅真实模式执行(sim 内不递归)。
@@ -645,6 +683,8 @@ private:
             }
         }
     }
+
+    //==============================================
 
     void advanceVehicles(double dt) {
         std::vector<double> next_s(agents_.size(), 0.0);
@@ -1164,7 +1204,7 @@ private:
             }
 
         //3. 实车模式----滚动时域规划
-            updateDwellAndTasks(dt);    //更新任务---任务
+            updateDwellAndTasks(dt);    //更新任务---任务   dt 
             rule_engine_->decide(agents_, dt);      //规则调度---决策
             realAdvance(dt);        //  用真实位姿更新车辆状态---执行
             if (tick_count_ % 5 == 0) runDeadlockRecovery();        //5*0.1=0.5s进行一次死锁检测
@@ -1175,12 +1215,16 @@ private:
             return;
         }
 
-        //4. 仿真模式-----一次性规划完成
-        updateDwellAndTasks(dt);
-        rule_engine_->decide(agents_, dt);
-        advanceVehicles(dt);
+        //=======仿真模式=======
+        // dt = 1.0 / pp_.update_rate; dt= 1 / 10 = 0.1s。
+
+        //从当前仿真状态的一拍推进，相当于系统真实时间向前走了一个dt
+        updateDwellAndTasks(dt);        //更新任务，到点停留并且分配新任务，生成路径
+        rule_engine_->decide(agents_, dt);      //多车协调决策，分配速度
+        advanceVehicles(dt);            //仿真推进
 
 
+        //4. 仿真模式---一次性触发完成
         if (tick_count_ % 5 == 0) runDeadlockRecovery();
 
         if (rb_one_shot_traj_) {    
@@ -1190,8 +1234,9 @@ private:
 
         //5. 仿真模式-----滚动时域规划完成 0.1*20=2s
         else if (tick_count_ % rb_horizon_refresh_ == 0) {
-            publishHorizon();
+            publishHorizon();       //从当前状态复制一份，临时向未来推演一段时间，生成未来轨迹
         }
+
         logAgentStatus();
         logStuckDiagnostics();
         marker_pub_->publish(agents_, rule_engine_->conflicts());
